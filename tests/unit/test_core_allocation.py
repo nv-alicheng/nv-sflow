@@ -155,3 +155,13 @@ def test_run_probe_raises_on_nonzero(fake_process):
     fake_process.allow_unregistered(True)
     with pytest.raises(RuntimeError, match="exit 3"):
         _run_probe(["sh", "-c", "echo boom >&2; exit 3"])
+
+
+def test_slurm_cluster_name_uses_module_run_when_not_passed(monkeypatch):
+    monkeypatch.delenv("SLURM_CLUSTER_NAME", raising=False)
+    monkeypatch.setattr(
+        "sflow.core.allocation._run_probe",
+        lambda cmd: "ClusterName = patched\n",
+    )
+    from sflow.core.allocation import slurm_cluster_name
+    assert slurm_cluster_name() == "patched"

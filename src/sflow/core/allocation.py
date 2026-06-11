@@ -72,8 +72,9 @@ def default_cache_dir() -> Path:
     return root / "ib_leaves"
 
 
-def slurm_cluster_name(*, run=_run_probe) -> str:
+def slurm_cluster_name(*, run=None) -> str:
     """SLURM_CLUSTER_NAME env if set, else parse `scontrol show config`."""
+    run = run or _run_probe
     env = os.environ.get("SLURM_CLUSTER_NAME")
     if env:
         return env.strip()
@@ -90,13 +91,14 @@ def discover_ib_leaves(
     cache_dir: Path | None = None,
     pattern: str = DEFAULT_LEAF_PATTERN,
     refresh: bool = False,
-    run=_run_probe,
+    run=None,
 ) -> list[str]:
     """Return the sorted unique set of IB-leaf feature names on the cluster.
 
     Reads ``<cache_dir>/<cluster>.json`` when present and not ``refresh``;
     otherwise probes ``scontrol show node -o`` and writes the cache.
     """
+    run = run or _run_probe
     cache_dir = cache_dir or default_cache_dir()
     cache_file = cache_dir / f"{cluster}.json"
     if not refresh and cache_file.exists():
