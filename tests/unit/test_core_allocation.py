@@ -1,11 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+
 import pytest
 
 from sflow.core.allocation import (
     compute_segment,
     overprovision_nodes,
+)
+from sflow.core.allocation import (
+    DEFAULT_LEAF_PATTERN,
+    combine_constraints,
+    discover_ib_leaves,
+    ib_leaf_constraint,
+    slurm_cluster_name,
 )
 
 
@@ -45,3 +54,83 @@ def test_overprovision_noop_when_divisible():
 
 def test_overprovision_segment_one_is_noop():
     assert overprovision_nodes(17, 1) == (17, 0)
+
+
+# ---------------------------------------------------------------------------
+# Task 2: IB-leaf discovery, cache, and constraint
+# ---------------------------------------------------------------------------
+
+
+def test_ib_leaf_constraint_matching_or():
+    assert ib_leaf_constraint(["a", "b", "c"]) == "[a|b|c]"
+
+
+def test_ib_leaf_constraint_single():
+    assert ib_leaf_constraint(["a"]) == "[a]"
+
+
+def test_ib_leaf_constraint_empty_raises():
+    with pytest.raises(ValueError):
+        ib_leaf_constraint([])
+
+
+def test_combine_constraints_anding():
+    assert combine_constraints("foo", "[a|b]") == "(foo)&[a|b]"
+    assert combine_constraints(None, "[a|b]") == "[a|b]"
+    assert combine_constraints("", "[a|b]") == "[a|b]"
+
+
+def test_slurm_cluster_name_prefers_env(monkeypatch):
+    monkeypatch.setenv("SLURM_CLUSTER_NAME", "lyris")
+    def boom(cmd):
+        raise AssertionError("probe should not run when env is set")
+    assert slurm_cluster_name(run=boom) == "lyris"
+
+
+def test_slurm_cluster_name_parses_scontrol(monkeypatch):
+    monkeypatch.delenv("SLURM_CLUSTER_NAME", raising=False)
+    def fake(cmd):
+        assert cmd == ["scontrol", "show", "config"]
+        return "ControlMachine = head\nClusterName = lyris\nSlurmUser = slurm\n"
+    assert slurm_cluster_name(run=fake) == "lyris"
+
+
+def test_discover_ib_leaves_probes_then_caches(tmp_path):
+    calls = []
+    def fake(cmd):
+        calls.append(cmd)
+        return (
+            "NodeName=n1 ActiveFeatures=nvlblk22,ibcleaf03-02,ts2\n"
+            "NodeName=n2 ActiveFeatures=nvlblk21,ibcleaf01-01,ts2\n"
+            "NodeName=n3 ActiveFeatures=nvlblk20,ibcleaf03-02\n"
+        )
+    leaves = discover_ib_leaves(
+        "lyris", cache_dir=tmp_path, pattern=DEFAULT_LEAF_PATTERN, run=fake
+    )
+    assert leaves == ["ibcleaf01-01", "ibcleaf03-02"]  # sorted, unique
+    assert len(calls) == 1
+    leaves2 = discover_ib_leaves(
+        "lyris", cache_dir=tmp_path, pattern=DEFAULT_LEAF_PATTERN, run=fake
+    )
+    assert leaves2 == leaves
+    assert len(calls) == 1
+    cached = json.loads((tmp_path / "lyris.json").read_text())
+    assert cached["leaves"] == leaves
+
+
+def test_discover_ib_leaves_refresh_reprobes(tmp_path):
+    calls = []
+    def fake(cmd):
+        calls.append(cmd)
+        return "NodeName=n1 ActiveFeatures=ibcleaf01-01\n"
+    discover_ib_leaves("c", cache_dir=tmp_path, pattern=DEFAULT_LEAF_PATTERN, run=fake)
+    discover_ib_leaves("c", cache_dir=tmp_path, pattern=DEFAULT_LEAF_PATTERN,
+                       run=fake, refresh=True)
+    assert len(calls) == 2
+
+
+def test_discover_ib_leaves_no_match_raises(tmp_path):
+    def fake(cmd):
+        return "NodeName=n1 ActiveFeatures=nvlblk22,ts2\n"
+    with pytest.raises(RuntimeError, match="no .* features"):
+        discover_ib_leaves("c", cache_dir=tmp_path, pattern=DEFAULT_LEAF_PATTERN, run=fake)

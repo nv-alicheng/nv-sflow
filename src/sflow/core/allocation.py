@@ -10,7 +10,13 @@ unit-testable without a cluster.
 
 from __future__ import annotations
 
+import json
 import math
+import os
+import re
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
 
 
 def compute_segment(gpu_counts: list[int], *, gpus_per_node: int) -> int:
@@ -36,3 +42,87 @@ def overprovision_nodes(needed: int, segment: int) -> tuple[int, int]:
         raise ValueError(f"segment must be > 0, got {segment}")
     final = math.ceil(needed / segment) * segment
     return final, final - needed
+
+
+# ---------------------------------------------------------------------------
+# IB-leaf discovery, cache, and constraint
+# ---------------------------------------------------------------------------
+
+DEFAULT_LEAF_PATTERN = r"ibcleaf[0-9-]+"
+
+
+def _run_probe(cmd: list[str]) -> str:
+    """Default subprocess runner: returns combined stdout+stderr text.
+
+    Patched in tests; the real callers shell out to scontrol.
+    """
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    return result.stdout + result.stderr
+
+
+def default_cache_dir() -> Path:
+    """~/.cache/sflow/ib_leaves, overridable via SFLOW_CACHE_DIR."""
+    base = os.environ.get("SFLOW_CACHE_DIR")
+    root = Path(base) if base else Path.home() / ".cache" / "sflow"
+    return root / "ib_leaves"
+
+
+def slurm_cluster_name(*, run=_run_probe) -> str:
+    """SLURM_CLUSTER_NAME env if set, else parse `scontrol show config`."""
+    env = os.environ.get("SLURM_CLUSTER_NAME")
+    if env:
+        return env.strip()
+    out = run(["scontrol", "show", "config"])
+    m = re.search(r"ClusterName\s*=\s*(\S+)", out)
+    if not m:
+        raise RuntimeError("could not determine SLURM cluster name from scontrol")
+    return m.group(1)
+
+
+def discover_ib_leaves(
+    cluster: str,
+    *,
+    cache_dir: Path | None = None,
+    pattern: str = DEFAULT_LEAF_PATTERN,
+    refresh: bool = False,
+    run=_run_probe,
+) -> list[str]:
+    """Return the sorted unique set of IB-leaf feature names on the cluster.
+
+    Reads ``<cache_dir>/<cluster>.json`` unless ``refresh``; otherwise probes
+    ``scontrol show node -o`` and writes the cache.
+    """
+    cache_dir = cache_dir or default_cache_dir()
+    cache_file = cache_dir / f"{cluster}.json"
+    if not refresh and cache_file.exists():
+        return list(json.loads(cache_file.read_text())["leaves"])
+
+    out = run(["scontrol", "show", "node", "-o"])
+    leaves = sorted(set(re.findall(pattern, out)))
+    if not leaves:
+        raise RuntimeError(
+            f"probe found no {pattern!r} features on cluster {cluster!r}; "
+            "pass --leaf-pattern if this cluster names IB leaves differently"
+        )
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_file.write_text(
+        json.dumps(
+            {"leaves": leaves, "probed_at": datetime.now(timezone.utc).isoformat()},
+            indent=2,
+        )
+    )
+    return leaves
+
+
+def ib_leaf_constraint(leaves: list[str]) -> str:
+    """Matching-OR feature constraint string: '[a|b|c]'."""
+    if not leaves:
+        raise ValueError("no IB-leaf features to build a constraint from")
+    return "[" + "|".join(leaves) + "]"
+
+
+def combine_constraints(existing: str | None, leaf: str) -> str:
+    """AND-combine an existing --constraint value with the leaf constraint."""
+    if not existing:
+        return leaf
+    return f"({existing})&{leaf}"
