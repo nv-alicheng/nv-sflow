@@ -6,14 +6,12 @@ import json
 import pytest
 
 from sflow.core.allocation import (
-    compute_segment,
-    overprovision_nodes,
-)
-from sflow.core.allocation import (
     DEFAULT_LEAF_PATTERN,
     combine_constraints,
+    compute_segment,
     discover_ib_leaves,
     ib_leaf_constraint,
+    overprovision_nodes,
     slurm_cluster_name,
 )
 
@@ -134,3 +132,26 @@ def test_discover_ib_leaves_no_match_raises(tmp_path):
         return "NodeName=n1 ActiveFeatures=nvlblk22,ts2\n"
     with pytest.raises(RuntimeError, match="no .* features"):
         discover_ib_leaves("c", cache_dir=tmp_path, pattern=DEFAULT_LEAF_PATTERN, run=fake)
+
+
+def test_discover_ib_leaves_corrupt_cache_reprobes(tmp_path):
+    (tmp_path / "c.json").write_text("{not valid json")
+    def fake(cmd):
+        return "NodeName=n1 ActiveFeatures=ibcleaf01-01\n"
+    leaves = discover_ib_leaves("c", cache_dir=tmp_path, pattern=DEFAULT_LEAF_PATTERN, run=fake)
+    assert leaves == ["ibcleaf01-01"]
+
+
+def test_slurm_cluster_name_no_match_raises(monkeypatch):
+    monkeypatch.delenv("SLURM_CLUSTER_NAME", raising=False)
+    def fake(cmd):
+        return "ControlMachine = head\nSlurmUser = slurm\n"
+    with pytest.raises(RuntimeError):
+        slurm_cluster_name(run=fake)
+
+
+def test_run_probe_raises_on_nonzero(fake_process):
+    from sflow.core.allocation import _run_probe
+    fake_process.allow_unregistered(True)
+    with pytest.raises(RuntimeError, match="exit 3"):
+        _run_probe(["sh", "-c", "echo boom >&2; exit 3"])

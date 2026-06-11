@@ -48,16 +48,21 @@ def overprovision_nodes(needed: int, segment: int) -> tuple[int, int]:
 # IB-leaf discovery, cache, and constraint
 # ---------------------------------------------------------------------------
 
-DEFAULT_LEAF_PATTERN = r"ibcleaf[0-9-]+"
+DEFAULT_LEAF_PATTERN = r"ibcleaf[0-9][0-9-]*"
 
 
 def _run_probe(cmd: list[str]) -> str:
-    """Default subprocess runner: returns combined stdout+stderr text.
+    """Default subprocess runner: returns stdout, raising on failure.
 
     Patched in tests; the real callers shell out to scontrol.
     """
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    return result.stdout + result.stderr
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"`{' '.join(cmd)}` failed (exit {result.returncode}): "
+            f"{result.stderr.strip() or result.stdout.strip()}"
+        )
+    return result.stdout
 
 
 def default_cache_dir() -> Path:
@@ -89,13 +94,17 @@ def discover_ib_leaves(
 ) -> list[str]:
     """Return the sorted unique set of IB-leaf feature names on the cluster.
 
-    Reads ``<cache_dir>/<cluster>.json`` unless ``refresh``; otherwise probes
-    ``scontrol show node -o`` and writes the cache.
+    Reads ``<cache_dir>/<cluster>.json`` when present and not ``refresh``;
+    otherwise probes ``scontrol show node -o`` and writes the cache.
     """
     cache_dir = cache_dir or default_cache_dir()
     cache_file = cache_dir / f"{cluster}.json"
     if not refresh and cache_file.exists():
-        return list(json.loads(cache_file.read_text())["leaves"])
+        try:
+            return list(json.loads(cache_file.read_text())["leaves"])
+        except (json.JSONDecodeError, KeyError, OSError):
+            # Corrupt/old-schema cache: treat as a miss and re-probe.
+            pass
 
     out = run(["scontrol", "show", "node", "-o"])
     leaves = sorted(set(re.findall(pattern, out)))
