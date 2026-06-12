@@ -3436,3 +3436,32 @@ def test_batch_force_segment_requires_gpus_per_node(mock_sflow_app, tmp_path):
     )
     assert result.exit_code != 0
     assert "gpus_per_node" in result.output.lower() or "gpus-per-node" in result.output.lower()
+
+
+def test_batch_force_segment_errors_on_unresolvable_count(mock_sflow_app, tmp_path):
+    # gpus.count -> single-var ref whose VALUE is a nested expr the simple
+    # resolver can't handle. Must FAIL LOUD, not silently drop the worker.
+    f = tmp_path / "nested.yaml"
+    f.write_text(
+        'version: "0.1"\n'
+        "variables:\n"
+        "  A:\n    type: integer\n    value: 2\n"
+        "  B:\n    type: integer\n    value: 8\n"
+        "  W:\n    value: ${{ variables.A * variables.B }}\n"
+        "backends:\n"
+        "  - name: slurm_cluster\n    type: slurm\n    default: true\n"
+        "    account: acct\n    partition: gb200\n    time: '01:00:00'\n"
+        "    nodes: 18\n    gpus_per_node: 4\n"
+        "workflow:\n  name: d\n  tasks:\n"
+        "    - name: worker\n      resources:\n        gpus:\n"
+        "          count: ${{ variables.W }}\n      script: ['echo hi']\n"
+    )
+    sbatch_path = tmp_path / "x.sh"
+    result = runner.invoke(
+        app,
+        ["batch", "--file", str(f), "--partition", "gb200", "--account", "acct",
+         "--nodes", "18", "--gpus-per-node", "4", "--sbatch-path", str(sbatch_path),
+         "--force-segment"],
+    )
+    assert result.exit_code != 0
+    assert "could not resolve" in result.output.lower() or "gpus.count" in result.output.lower()

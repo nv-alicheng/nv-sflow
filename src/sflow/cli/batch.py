@@ -1015,9 +1015,17 @@ def _resolve_task_gpu_counts(
             gpus = res.get("gpus") if isinstance(res, dict) else None
             if not isinstance(gpus, dict) or "count" not in gpus:
                 continue
-            resolved = _resolve_int(gpus["count"])
-            if resolved is not None:
-                counts.append(resolved)
+            raw_count = gpus["count"]
+            resolved = _resolve_int(raw_count)
+            if resolved is None:
+                raise typer.BadParameter(
+                    f"--force-segment: could not resolve gpus.count={raw_count!r} "
+                    f"for task {task.get('name', '?')!r} to an integer. Use a literal "
+                    f"or a simple ${{{{ variables.X }}}} reference whose value is an "
+                    f"integer (nested/computed expressions are not supported here; "
+                    f"simplify the variable or omit --force-segment)."
+                )
+            counts.append(resolved)
     return counts
 
 

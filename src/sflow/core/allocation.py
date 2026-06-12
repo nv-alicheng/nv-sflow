@@ -115,13 +115,16 @@ def discover_ib_leaves(
             f"probe found no {pattern!r} features on cluster {cluster!r}; "
             "pass --leaf-pattern if this cluster names IB leaves differently"
         )
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    cache_file.write_text(
-        json.dumps(
-            {"leaves": leaves, "probed_at": datetime.now(timezone.utc).isoformat()},
-            indent=2,
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(
+            json.dumps(
+                {"leaves": leaves, "probed_at": datetime.now(timezone.utc).isoformat()},
+                indent=2,
+            )
         )
-    )
+    except OSError:
+        pass
     return leaves
 
 

@@ -165,3 +165,15 @@ def test_slurm_cluster_name_uses_module_run_when_not_passed(monkeypatch):
     )
     from sflow.core.allocation import slurm_cluster_name
     assert slurm_cluster_name() == "patched"
+
+
+def test_discover_ib_leaves_cache_write_failure_returns_leaves(tmp_path):
+    # cache_dir whose parent is a FILE -> mkdir raises OSError -> must still
+    # return probed leaves (best-effort cache).
+    blocker = tmp_path / "blocker"
+    blocker.write_text("i am a file, not a dir")
+    cache_dir = blocker / "sub"  # mkdir(parents=True) under a file -> OSError
+    def fake(cmd):
+        return "NodeName=n1 ActiveFeatures=ibcleaf01-01\n"
+    leaves = discover_ib_leaves("c", cache_dir=cache_dir, pattern=DEFAULT_LEAF_PATTERN, run=fake)
+    assert leaves == ["ibcleaf01-01"]
