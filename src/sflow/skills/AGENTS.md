@@ -40,6 +40,8 @@ Before writing any config, ask the user for:
 - SLURM account, partition, GPUs per node, GPU type (H100/GB200/GB300)
 - Container image, model path on cluster
 - Extra sbatch/srun args (`--exclusive`, `--segment`, etc.)
+- `sflow batch` only: `--force-segment` (auto `--segment` + node overprovision)
+  and `--force-single-ib-leaf` (single IB-leaf `--constraint`) shape the allocation.
 
 Do not assume defaults for these values.
 

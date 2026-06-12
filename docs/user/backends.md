@@ -139,3 +139,44 @@ sflow batch -f workflow.yaml -e "--gpus-per-node=8" -e "--segment=2"
 
 This is useful for quick adjustments or when testing different cluster configurations.
 :::
+
+### Automatic segment + overprovisioning: `--force-segment`
+
+On GB200/GB300 clusters each data-/tensor-parallel worker must stay
+rack-contiguous. Instead of hand-writing `--segment=N`, pass `--force-segment`
+to `sflow batch`. sflow derives the segment from the workflow's worker GPU
+counts — the LCM over GPU-bearing tasks of `ceil(gpus_per_worker / gpus_per_node)`
+— and rounds `--nodes` up to a multiple of it, leaving any spare nodes idle.
+
+```bash
+# disagg: 16-GPU decode worker + 2-GPU prefill worker, 4 GPUs/node, 17 nodes needed
+sflow batch -f config.yaml -f slurm_env.yaml -f template.yaml \
+  --partition gb200 --account my_acct --nodes 17 --gpus-per-node 4 \
+  --force-segment
+# emits:  #SBATCH --segment=4   #SBATCH --nodes=20   (3 nodes idle)
+```
+
+`--force-segment` needs `gpus_per_node` (from the backend config or `--gpus-per-node`)
+and a node count (`--nodes` or a derivable backend `nodes`); it errors clearly if
+`gpus_per_node` cannot be determined.
+
+### Single IB leaf: `--force-single-ib-leaf`
+
+On clusters running the `topology/block` plugin the IB leaf is not part of the
+SLURM topology tree, so `--switches` is a no-op. `--force-single-ib-leaf` instead
+emits a matching-OR feature constraint that forces every allocated node onto one
+IB leaf — required for disaggregated serving, where context↔generation KV
+transfer fails if it crosses an IB leaf group.
+
+sflow probes the cluster's leaf features once (`scontrol show node -o`, matching
+`--leaf-pattern`, default `ibcleaf[0-9][0-9-]*`), caches them at
+`~/.cache/sflow/ib_leaves/<cluster>.json` (override the root with `SFLOW_CACHE_DIR`),
+and builds the constraint:
+
+```bash
+sflow batch -f config.yaml ... --force-single-ib-leaf
+# emits:  #SBATCH --constraint=[ibcleaf01-01|ibcleaf01-02|...]
+```
+
+Use `--refresh-leaf-cache` to re-probe, and `--leaf-pattern` if your cluster
+names IB leaves differently.

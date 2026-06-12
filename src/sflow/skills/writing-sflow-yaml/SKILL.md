@@ -159,6 +159,11 @@ Total GPU slots = GPUs_per_worker * replicas (per task)
 Nodes needed    = ceil(total_slots / gpus_per_node)
 ```
 
+> On GB200/GB300, `sflow batch --force-segment` overprovisions the node count
+> above this floor so each worker stays rack-contiguous, and
+> `--force-single-ib-leaf` keeps the allocation on one IB leaf. These are
+> `sflow batch` CLI flags, not config fields.
+
 The `TP * DP * PP` formula is a common pattern but not universal -- some frameworks
 calculate GPU requirements differently (e.g., attention DP, expert parallelism). When
 unsure, ask the user or check the framework's documentation for the correct GPU count.

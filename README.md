@@ -50,7 +50,7 @@ All frameworks share a common infrastructure layer (etcd, NATS, frontend, nginx)
 | Command | Purpose | Key Flags |
 |---------|---------|-----------|
 | `sflow run` | Execute a workflow | `--dry-run` `--tui` `--set` `-f` (multi-file) |
-| `sflow batch` | Generate sbatch scripts | `--submit` `--bulk-input` `--row` |
+| `sflow batch` | Generate sbatch scripts | `--submit` `--bulk-input` `--row` `--force-segment` `--force-single-ib-leaf` |
 | `sflow compose` | Merge multiple YAMLs | `--resolve` `--missable-tasks` `-o` |
 | `sflow visualize` | Render DAG graph | `--format png/svg/mermaid` |
 | `sflow sample` | List / copy examples | `--list` `-o` |
@@ -106,6 +106,11 @@ sflow run \
   -f sglang/prefill.yaml -f sglang/decode.yaml -f benchmark_aiperf.yaml \
   --missable-tasks agg_server --tui
 ```
+
+- On GB200/GB300 clusters, `sflow batch` accepts `--force-segment` (auto-derive
+  `--segment` + overprovision `--nodes`) and `--force-single-ib-leaf`
+  (single-IB-leaf `--constraint`) to shape the allocation — see
+  [docs/user/backends.md](docs/user/backends.md).
 
 Export AI agent skills for your IDE:
 
