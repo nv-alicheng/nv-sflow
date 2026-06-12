@@ -20,6 +20,7 @@ import typer
 from sflow.app.sflow import SflowApp
 from sflow.cli import DOCS_URL, app
 from sflow.config.resolver import enrich_error_with_location
+from sflow.core.allocation import DEFAULT_LEAF_PATTERN
 from sflow.logging import configure_logging, get_logger
 
 _logger = get_logger(__name__)
@@ -303,7 +304,7 @@ def _generate_sbatch_script(
     sflow_version: str | None,
     force_segment: bool = False,
     force_single_ib_leaf: bool = False,
-    leaf_pattern: str = "ibcleaf[0-9-]+",
+    leaf_pattern: str = DEFAULT_LEAF_PATTERN,
     refresh_leaf_cache: bool = False,
 ) -> str:
     """Generate the content of an sbatch script that wraps ``sflow run``."""
@@ -355,6 +356,10 @@ def _generate_sbatch_script(
                 "--force-segment requires a node count (set backends[].nodes or --nodes)"
             )
         gpu_counts = _resolve_task_gpu_counts(files, set_var)
+        if not gpu_counts:
+            _logger.warning(
+                "--force-segment: no GPU-bearing tasks found; segment defaults to 1 (no-op)"
+            )
         segment = allocation.compute_segment(gpu_counts, gpus_per_node=gpus_per_node)
         effective_nodes, _idle = allocation.overprovision_nodes(effective_nodes, segment)
 
@@ -2006,9 +2011,9 @@ def batch(
         str,
         typer.Option(
             "--leaf-pattern",
-            help="Regex matching IB-leaf node-feature names (default: ibcleaf[0-9-]+).",
+            help="Regex matching IB-leaf node-feature names (default: ibcleaf[0-9][0-9-]*).",
         ),
-    ] = "ibcleaf[0-9-]+",
+    ] = DEFAULT_LEAF_PATTERN,
     refresh_leaf_cache: Annotated[
         bool,
         typer.Option(

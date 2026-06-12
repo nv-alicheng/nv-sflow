@@ -3405,3 +3405,34 @@ def test_batch_force_single_ib_leaf(mock_sflow_app, ifb_batch_config, tmp_path, 
     assert result.exit_code == 0, result.output
     text = sbatch_path.read_text()
     assert "#SBATCH --constraint=[ibcleaf01-01|ibcleaf02-01]" in text
+
+
+def test_batch_force_segment_requires_gpus_per_node(mock_sflow_app, tmp_path):
+    f = tmp_path / "nogpn.yaml"
+    f.write_text(
+        'version: "0.1"\n'
+        "backends:\n"
+        "  - name: slurm_cluster\n"
+        "    type: slurm\n"
+        "    default: true\n"
+        "    account: acct\n"
+        "    partition: gb200\n"
+        "    time: '01:00:00'\n"
+        "    nodes: 18\n"
+        "workflow:\n"
+        "  name: ifb\n"
+        "  tasks:\n"
+        "    - name: server\n"
+        "      resources:\n"
+        "        gpus:\n"
+        "          count: 8\n"
+        "      script: ['echo hi']\n"
+    )
+    sbatch_path = tmp_path / "x.sh"
+    result = runner.invoke(
+        app,
+        ["batch", "--file", str(f), "--partition", "gb200", "--account", "acct",
+         "--nodes", "18", "--sbatch-path", str(sbatch_path), "--force-segment"],
+    )
+    assert result.exit_code != 0
+    assert "gpus_per_node" in result.output.lower() or "gpus-per-node" in result.output.lower()
