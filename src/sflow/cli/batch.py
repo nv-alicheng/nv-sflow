@@ -301,6 +301,10 @@ def _generate_sbatch_script(
     sbatch_extra_args: list[str] | None,
     sflow_venv_path: Path | None,
     sflow_version: str | None,
+    force_segment: bool = False,
+    force_single_ib_leaf: bool = False,
+    leaf_pattern: str = "ibcleaf[0-9-]+",
+    refresh_leaf_cache: bool = False,
 ) -> str:
     """Generate the content of an sbatch script that wraps ``sflow run``."""
     sflow_cmd_parts = ["sflow", "run"]
@@ -337,18 +341,57 @@ def _generate_sbatch_script(
         f"#SBATCH --account={account}",
     ]
 
-    if nodes is not None:
-        sbatch_directives.append(f"#SBATCH --nodes={nodes}")
+    from sflow.core import allocation
+
+    effective_nodes = nodes
+    if force_segment:
+        if gpus_per_node is None:
+            raise typer.BadParameter(
+                "--force-segment requires gpus_per_node (set it in the slurm "
+                "backend config or pass --gpus-per-node)"
+            )
+        if effective_nodes is None:
+            raise typer.BadParameter(
+                "--force-segment requires a node count (set backends[].nodes or --nodes)"
+            )
+        gpu_counts = _resolve_task_gpu_counts(files, set_var)
+        segment = allocation.compute_segment(gpu_counts, gpus_per_node=gpus_per_node)
+        effective_nodes, _idle = allocation.overprovision_nodes(effective_nodes, segment)
+
+    if effective_nodes is not None:
+        sbatch_directives.append(f"#SBATCH --nodes={effective_nodes}")
 
     if time:
         sbatch_directives.append(f"#SBATCH --time={time}")
 
-    if sbatch_extra_args:
-        resolved_extra_args = _resolve_sbatch_extra_args(
-            sbatch_extra_args, files, set_var
+    resolved_extra_args = (
+        _resolve_sbatch_extra_args(sbatch_extra_args, files, set_var)
+        if sbatch_extra_args else []
+    )
+
+    if force_segment:
+        sbatch_directives.append(f"#SBATCH --segment={segment}")
+
+    if force_single_ib_leaf:
+        cluster = allocation.slurm_cluster_name()
+        leaves = allocation.discover_ib_leaves(
+            cluster, pattern=leaf_pattern, refresh=refresh_leaf_cache
         )
-        for extra_arg in resolved_extra_args:
-            sbatch_directives.append(f"#SBATCH {extra_arg}")
+        leaf = allocation.ib_leaf_constraint(leaves)
+        existing = next(
+            (a.split("=", 1)[1] for a in resolved_extra_args
+             if a.startswith("--constraint=")),
+            None,
+        )
+        resolved_extra_args = [
+            a for a in resolved_extra_args if not a.startswith("--constraint=")
+        ]
+        resolved_extra_args.append(
+            f"--constraint={allocation.combine_constraints(existing, leaf)}"
+        )
+
+    for extra_arg in resolved_extra_args:
+        sbatch_directives.append(f"#SBATCH {extra_arg}")
 
     script_lines = [
         "#!/bin/bash",
@@ -906,6 +949,71 @@ def _derive_nodes(
         if result is not None:
             return result
     return None
+
+
+def _resolve_task_gpu_counts(
+    config_files: list[Path],
+    cli_overrides: list[str] | None = None,
+) -> list[int]:
+    """Resolve each task's resources.gpus.count to an int across config files.
+
+    Mirrors _derive_nodes: merges variables, then resolves ${{ variables.X }}
+    single-var refs / literals for every task that declares a GPU count.
+    """
+    import re as _re
+    import yaml as _yaml
+
+    merged_var_map: dict[str, Any] = {}
+    all_data: list[dict] = []
+    for f in config_files:
+        try:
+            with open(f) as fh:
+                raw = _yaml.safe_load(fh)
+        except Exception:
+            continue
+        if isinstance(raw, dict):
+            all_data.append(raw)
+            merged_var_map.update(_build_var_map(raw))
+    for entry in cli_overrides or []:
+        if "=" in entry:
+            k, v = entry.split("=", 1)
+            merged_var_map[k] = v
+
+    def _resolve_int(val: Any) -> int | None:
+        if isinstance(val, int):
+            return val
+        if isinstance(val, str):
+            m = _re.search(r"\$\{\{\s*variables\.(\w+)\s*\}\}", val)
+            if m:
+                ref = merged_var_map.get(m.group(1))
+                if ref is not None:
+                    try:
+                        return int(ref)
+                    except (ValueError, TypeError):
+                        return None
+            else:
+                try:
+                    return int(val)
+                except (ValueError, TypeError):
+                    return None
+        return None
+
+    counts: list[int] = []
+    for d in all_data:
+        wf = d.get("workflow")
+        if not isinstance(wf, dict):
+            continue
+        for task in wf.get("tasks") or []:
+            if not isinstance(task, dict):
+                continue
+            res = task.get("resources")
+            gpus = res.get("gpus") if isinstance(res, dict) else None
+            if not isinstance(gpus, dict) or "count" not in gpus:
+                continue
+            resolved = _resolve_int(gpus["count"])
+            if resolved is not None:
+                counts.append(resolved)
+    return counts
 
 
 def _classify_csv_columns(
@@ -1874,6 +1982,40 @@ def batch(
             "Can be used multiple times.",
         ),
     ] = None,
+    force_segment: Annotated[
+        bool,
+        typer.Option(
+            "--force-segment",
+            help="Derive --segment from the largest worker's GPU span (LCM of "
+            "ceil(gpus_per_worker / gpus_per_node)) and overprovision --nodes up to "
+            "a multiple of it, emitted as #SBATCH directives. Keeps each DP/TP "
+            "worker rack-contiguous.",
+        ),
+    ] = False,
+    force_single_ib_leaf: Annotated[
+        bool,
+        typer.Option(
+            "--force-single-ib-leaf",
+            help="Pin the allocation to one IB leaf via a matching-OR "
+            "#SBATCH --constraint. Probes the cluster's leaf features once "
+            "(scontrol show node) and caches them. Needed on topology/block "
+            "clusters where --switches is a no-op.",
+        ),
+    ] = False,
+    leaf_pattern: Annotated[
+        str,
+        typer.Option(
+            "--leaf-pattern",
+            help="Regex matching IB-leaf node-feature names (default: ibcleaf[0-9-]+).",
+        ),
+    ] = "ibcleaf[0-9-]+",
+    refresh_leaf_cache: Annotated[
+        bool,
+        typer.Option(
+            "--refresh-leaf-cache",
+            help="Re-probe IB-leaf features instead of using the cached list.",
+        ),
+    ] = False,
     # runtime options
     sflow_venv_path: Annotated[
         Optional[Path],
@@ -2273,6 +2415,10 @@ def batch(
         sbatch_extra_args=sbatch_extra_args,
         sflow_venv_path=sflow_venv_path,
         sflow_version=sflow_version,
+        force_segment=force_segment,
+        force_single_ib_leaf=force_single_ib_leaf,
+        leaf_pattern=leaf_pattern,
+        refresh_leaf_cache=refresh_leaf_cache,
     )
 
     # Generate composed/resolved YAML alongside the sbatch script

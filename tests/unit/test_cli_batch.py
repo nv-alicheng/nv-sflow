@@ -3250,3 +3250,158 @@ def test_batch_defaults_sflow_version_from_execution_env(
         "git+https://github.com/NVIDIA/nv-sflow.git@feature/infmax_v3"
         in script_content
     )
+
+
+# ---------------------------------------------------------------------------
+# --force-segment / --force-single-ib-leaf tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def ifb_batch_config(tmp_path):
+    f = tmp_path / "ifb.yaml"
+    f.write_text(
+        'version: "0.1"\n'
+        "backends:\n"
+        "  - name: slurm_cluster\n"
+        "    type: slurm\n"
+        "    default: true\n"
+        "    account: acct\n"
+        "    partition: gb200\n"
+        "    time: '01:00:00'\n"
+        "    nodes: 18\n"
+        "    gpus_per_node: 4\n"
+        "workflow:\n"
+        "  name: ifb\n"
+        "  tasks:\n"
+        "    - name: server\n"
+        "      resources:\n"
+        "        gpus:\n"
+        "          count: 8\n"
+        "      script:\n"
+        "        - echo hi\n"
+    )
+    return f
+
+
+@pytest.fixture
+def ifb_varref_config(tmp_path):
+    # Mirrors the REAL config: gpus.count and gpus_per_node are single-var refs.
+    f = tmp_path / "ifb_varref.yaml"
+    f.write_text(
+        'version: "0.1"\n'
+        "variables:\n"
+        "  GPUS_PER_DP_RANK:\n    type: integer\n    value: 8\n"
+        "  GPUS_PER_NODE:\n    type: integer\n    value: 4\n"
+        "backends:\n"
+        "  - name: slurm_cluster\n"
+        "    type: slurm\n"
+        "    default: true\n"
+        "    account: acct\n"
+        "    partition: gb200\n"
+        "    time: '01:00:00'\n"
+        "    nodes: 18\n"
+        "    gpus_per_node: ${{ variables.GPUS_PER_NODE }}\n"
+        "workflow:\n"
+        "  name: ifb\n"
+        "  tasks:\n"
+        "    - name: server\n"
+        "      resources:\n"
+        "        gpus:\n"
+        "          count: ${{ variables.GPUS_PER_DP_RANK }}\n"
+        "      script: ['echo hi']\n"
+    )
+    return f
+
+
+@pytest.fixture
+def disagg_batch_config(tmp_path):
+    f = tmp_path / "disagg.yaml"
+    f.write_text(
+        'version: "0.1"\n'
+        "backends:\n"
+        "  - name: slurm_cluster\n"
+        "    type: slurm\n"
+        "    default: true\n"
+        "    account: acct\n"
+        "    partition: gb200\n"
+        "    time: '01:00:00'\n"
+        "    nodes: 17\n"
+        "    gpus_per_node: 4\n"
+        "workflow:\n"
+        "  name: disagg\n"
+        "  tasks:\n"
+        "    - name: gen\n"
+        "      resources:\n"
+        "        gpus:\n"
+        "          count: 16\n"
+        "      script: ['echo gen']\n"
+        "    - name: ctx\n"
+        "      resources:\n"
+        "        gpus:\n"
+        "          count: 2\n"
+        "      script: ['echo ctx']\n"
+    )
+    return f
+
+
+def test_batch_force_segment_ifb(mock_sflow_app, ifb_batch_config, tmp_path):
+    sbatch_path = tmp_path / "ifb.sh"
+    result = runner.invoke(
+        app,
+        ["batch", "--file", str(ifb_batch_config), "--partition", "gb200",
+         "--account", "acct", "--nodes", "18", "--gpus-per-node", "4",
+         "--sbatch-path", str(sbatch_path), "--force-segment"],
+    )
+    assert result.exit_code == 0, result.output
+    text = sbatch_path.read_text()
+    assert "#SBATCH --segment=2" in text
+    assert "#SBATCH --nodes=18" in text
+
+
+def test_batch_force_segment_varref_real_config_pattern(mock_sflow_app, ifb_varref_config, tmp_path):
+    sbatch_path = tmp_path / "vr.sh"
+    result = runner.invoke(
+        app,
+        ["batch", "--file", str(ifb_varref_config), "--partition", "gb200",
+         "--account", "acct", "--nodes", "18",
+         "--sbatch-path", str(sbatch_path), "--force-segment"],
+    )
+    assert result.exit_code == 0, result.output
+    text = sbatch_path.read_text()
+    assert "#SBATCH --segment=2" in text  # gpus.count=${{GPUS_PER_DP_RANK}}=8 -> span 2
+
+
+def test_batch_force_segment_disagg_overprovisions(mock_sflow_app, disagg_batch_config, tmp_path):
+    sbatch_path = tmp_path / "disagg.sh"
+    result = runner.invoke(
+        app,
+        ["batch", "--file", str(disagg_batch_config), "--partition", "gb200",
+         "--account", "acct", "--nodes", "17", "--gpus-per-node", "4",
+         "--sbatch-path", str(sbatch_path), "--force-segment"],
+    )
+    assert result.exit_code == 0, result.output
+    text = sbatch_path.read_text()
+    assert "#SBATCH --segment=4" in text
+    assert "#SBATCH --nodes=20" in text  # 17 -> 20 (lcm(4,1)=4)
+
+
+def test_batch_force_single_ib_leaf(mock_sflow_app, ifb_batch_config, tmp_path, monkeypatch):
+    monkeypatch.setenv("SLURM_CLUSTER_NAME", "testcluster")
+    monkeypatch.setenv("SFLOW_CACHE_DIR", str(tmp_path / "cache"))
+    sbatch_path = tmp_path / "leaf.sh"
+    with patch(
+        "sflow.core.allocation._run_probe",
+        lambda cmd: "NodeName=n1 ActiveFeatures=ibcleaf01-01\n"
+        "NodeName=n2 ActiveFeatures=ibcleaf02-01\n",
+    ):
+        result = runner.invoke(
+            app,
+            ["batch", "--file", str(ifb_batch_config), "--partition", "gb200",
+             "--account", "acct", "--nodes", "18", "--gpus-per-node", "4",
+             "--sbatch-path", str(sbatch_path),
+             "--force-single-ib-leaf", "--refresh-leaf-cache"],
+        )
+    assert result.exit_code == 0, result.output
+    text = sbatch_path.read_text()
+    assert "#SBATCH --constraint=[ibcleaf01-01|ibcleaf02-01]" in text
